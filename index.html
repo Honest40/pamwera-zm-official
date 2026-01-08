@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pamwera ZM</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js";
+import {
+ getAuth,
+ createUserWithEmailAndPassword,
+ signInWithEmailAndPassword,
+ onAuthStateChanged,
+ signOut
+} from "https://www.gstatic.com/firebasejs/9.23.0/firebase-auth.js";
+import {
+ getDatabase,
+ ref,
+ set,
+ push,
+ onChildAdded,
+ onValue,
+ get
+} from "https://www.gstatic.com/firebasejs/9.23.0/firebase-database.js";
+import {
+ getStorage,
+ ref as sRef,
+ uploadBytes,
+ getDownloadURL
+} from "https://www.gstatic.com/firebasejs/9.23.0/firebase-storage.js";
+
+/* 🔐 FIREBASE CONFIG — UNCHANGED */
+const firebaseConfig = {
+ apiKey: "AIzaSyBV3Gq6_Xe_i6C1uX8LKKjk-sNy2K13bII",
+ authDomain: "hb-live-chart.firebaseapp.com",
+ databaseURL: "https://hb-live-chart-default-rtdb.firebaseio.com",
+ projectId: "hb-live-chart",
+ storageBucket: "hb-live-chart.firebasestorage.app",
+ messagingSenderId: "523823843592",
+ appId: "1:523823843592:web:2c162475c40c2be9ed04bd"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getDatabase(app);
+const storage = getStorage(app);
+
+let currentUser = null;
+let currentRoom = "public";
+let messageListener = null;
+
+window.addEventListener("DOMContentLoaded", () => {
+
+ /* ===== DOM ===== */
+ const email = document.getElementById("email");
+ const password = document.getElementById("password");
+ const authBox = document.getElementById("authBox");
+ const appBox = document.getElementById("appBox");
+ const msg = document.getElementById("msg");
+ const file = document.getElementById("file");
+ const messages = document.getElementById("messages");
+ const chatTitle = document.getElementById("chatTitle");
+ const rooms = document.getElementById("rooms");
+ const roomName = document.getElementById("roomName");
+ const inboxUsers = document.getElementById("inboxUsers");
+
+ const emojiPanel = document.getElementById("emojiPanel");
+ const replyBox = document.getElementById("replyBox");
+ const replyText = document.getElementById("replyText");
+ const recordBtn = document.getElementById("recordBtn");
+
+ const pname = document.getElementById("pname");
+ const plocation = document.getElementById("plocation");
+ const pstatus = document.getElementById("pstatus");
+
+ let replyTo = null;
+
+ /* ===== AUTH ===== */
+ window.login = async () => {
+  await signInWithEmailAndPassword(auth, email.value, password.value)
+   .catch(e => alert(e.message));
+ };
+
+ window.register = async () => {
+  await createUserWithEmailAndPassword(auth, email.value, password.value)
+   .catch(e => alert(e.message));
+ };
+
+ window.logout = () => signOut(auth);
+
+ onAuthStateChanged(auth, user => {
+  if (!user) {
+   authBox.style.display = "block";
+   appBox.style.display = "none";
+   return;
+  }
+  currentUser = user;
+  authBox.style.display = "none";
+  appBox.style.display = "block";
+  loadProfile();
+  loadRooms();
+  loadInboxUsers();
+  switchRoom("public");
+ });
+
+ /* ===== PROFILE ===== */
+ function loadProfile() {
+  get(ref(db, "profiles/" + currentUser.uid)).then(s => {
+   if (!s.exists()) return;
+   pname.value = s.val().name || "";
+   plocation.value = s.val().location || "";
+   pstatus.value = s.val().status || "";
+  });
+ }
+
+ window.saveProfile = () => {
+  set(ref(db, "profiles/" + currentUser.uid), {
+   name: pname.value,
+   location: plocation.value,
+   status: pstatus.value
+  }).then(() => alert("Profile saved"));
+ };
+
+ /* ===== ROOMS ===== */
+ function loadRooms() {
+  onValue(ref(db, "rooms"), snap => {
+   rooms.innerHTML = "";
+   snap.forEach(r => {
+    const div = document.createElement("div");
+    div.className = "room";
+    div.textContent = r.val().name;
+    div.onclick = () => switchRoom(r.key);
+    rooms.appendChild(div);
+   });
+  });
+ }
+
+ window.createRoom = () => {
+  const id = push(ref(db, "rooms")).key;
+  set(ref(db, "rooms/" + id), {
+   name: roomName.value,
+   admin: currentUser.uid
+  });
+  roomName.value = "";
+ };
+
+ /* ===== CHAT (ROOMS) ===== */
+ function switchRoom(id) {
+  currentRoom = id;
+  chatTitle.innerText = id;
+  messages.innerHTML = "";
+  if (messageListener) messageListener();
+
+  messageListener = onChildAdded(ref(db, "chats/" + id), snap => {
+   const m = snap.val();
+   const div = document.createElement("div");
+   div.className = "msg";
+   div.innerHTML = `
+    <strong>${m.name || m.email}</strong><br>
+    ${m.reply ? `<em>Reply: ${m.reply}</em><br>` : ""}
+    ${m.text || ""}
+    ${m.file ? `<br><a href="${m.file}" target="_blank">📎 File</a>` : ""}
+    ${m.audio ? `<audio controls src="${m.audio}"></audio>` : ""}
+   `;
+   messages.appendChild(div);
+   messages.scrollTop = messages.scrollHeight;
+  });
+ }
+
+ /* ===== SEND (ROOMS/INBOX OVERRIDE SAFE) ===== */
+ window.send = async () => {
+  if (!msg.value && !file.files[0]) return;
+
+  let fileURL = "";
+  if (file.files[0]) {
+   const r = sRef(storage, (currentRoom.startsWith("inbox")?"inbox/files/":"files/") + Date.now() + "_" + file.files[0].name);
+   await uploadBytes(r, file.files[0]);
+   fileURL = await getDownloadURL(r);
+  }
+
+  const p = await get(ref(db, "profiles/" + currentUser.uid));
+  const name = p.exists() ? p.val().name : currentUser.email;
+
+  push(ref(db, (currentRoom.startsWith("inbox")?"inbox/":"chats/") + currentRoom, {
+   text: msg.value,
+   reply: replyTo,
+   file: fileURL,
+   email: currentUser.email,
+   name,
+   from: currentUser.uid,
+   time: Date.now()
+  }));
+
+  replyTo = null;
+  replyBox.style.display = "none";
+  msg.value = "";
+  file.value = "";
+ };
+
+ /* ===== EMOJI ===== */
+ window.addEmoji = e => msg.value += e;
+ msg.addEventListener("focus", () => emojiPanel.style.display = "block");
+
+ /* ===== REPLY ===== */
+ window.replyMessage = t => {
+  replyTo = t;
+  replyText.innerText = t;
+  replyBox.style.display = "block";
+ };
+ window.cancelReply = () => {
+  replyTo = null;
+  replyBox.style.display = "none";
+ };
+
+ /* ===== VOICE ===== */
+ let recorder, audioChunks = [];
+ recordBtn.onmousedown = async () => {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recorder = new MediaRecorder(stream);
+  recorder.start();
+  audioChunks = [];
+  recorder.ondataavailable = e => audioChunks.push(e.data);
+ };
+ recordBtn.onmouseup = () => {
+  recorder.stop();
+  recorder.onstop = async () => {
+   const blob = new Blob(audioChunks, { type: "audio/webm" });
+   const r = sRef(storage, (currentRoom.startsWith("inbox")?"inbox/voices/":"voices/") + Date.now() + ".webm");
+   await uploadBytes(r, blob);
+   const url = await getDownloadURL(r);
+   push(ref(db, (currentRoom.startsWith("inbox")?"inbox/":"chats/") + currentRoom, {
+    audio: url,
+    email: currentUser.email,
+    from: currentUser.uid,
+    time: Date.now()
+   }));
+  };
+ };
+
+ /* ===== INBOX ===== */
+ function loadInboxUsers() {
+  onValue(ref(db,"profiles"), snap=>{
+   inboxUsers.innerHTML="";
+   snap.forEach(u=>{
+    if(u.key===currentUser.uid) return;
+    const div=document.createElement("div");
+    div.className="room";
+    div.textContent=u.val().name || "User";
+    div.onclick=()=>openInbox(u.key);
+    inboxUsers.appendChild(div);
+   });
+  });
+ }
+
+ function openInbox(otherUserId){
+  const inboxId=[currentUser.uid,otherUserId].sort().join("_");
+  switchInbox(inboxId,otherUserId);
+ }
+
+ function switchInbox(inboxId,otherUserId){
+  currentRoom="inbox_"+inboxId;
+  chatTitle.innerText="Inbox Chat";
+  messages.innerHTML="";
+  if(messageListener) messageListener();
+
+  messageListener = onChildAdded(ref(db,"inbox/"+inboxId), snap=>{
+   const m=snap.val();
+   const div=document.createElement("div");
+   div.className="msg";
+   div.innerHTML = `
+    <strong>${m.from===currentUser.uid?"You":"User"}</strong><br>
+    ${m.text||""}
+    ${m.file?`<br><a href="${m.file}" target="_blank">📎 File</a>`:""}
+    ${m.audio?`<audio controls src="${m.audio}"></audio>`:""}
+   `;
+   messages.appendChild(div);
+   messages.scrollTop=messages.scrollHeight;
+  });
+
+  window.send = async ()=>{
+   if(!msg.value && !file.files[0]) return;
+   let fileURL="";
+   if(file.files[0]){
+    const r = sRef(storage,"inbox/"+Date.now()+"_"+file.files[0].name);
+    await uploadBytes(r,file.files[0]);
+    fileURL = await getDownloadURL(r);
+   }
+   push(ref(db,"inbox/"+inboxId),{
+    text:msg.value,
+    file:fileURL,
+    from:currentUser.uid,
+    to:otherUserId,
+    time:Date.now()
+   });
+   msg.value="";
+   file.value="";
+  };
+ }
+
+});
+</script>
+
+<style>
+body{margin:0;font-family:Arial;background:#fff}
+.header{background:#c40000;color:#fff;padding:14px;text-align:center;font-weight:bold}
+.nav{display:flex;border-bottom:2px solid #c40000}
+.nav button{flex:1;padding:12px;border:none;background:#fff;color:#c40000;font-weight:bold}
+#appBox{display:none}
+.page{display:none;height:calc(100vh - 100px)}
+#chatPage{display:flex}
+.sidebar{width:260px;border-right:2px solid #c40000;padding:10px}
+.chat{flex:1;display:flex;flex-direction:column}
+#messages{flex:1;overflow:auto;padding:10px}
+.msg{background:#f8f8f8;padding:10px;margin-bottom:8px;border-left:4px solid #c40000;border-radius:8px}
+.msg strong{font-size:18px;color:#c40000}
+input,button{width:100%;padding:10px;margin:4px 0}
+button{background:#c40000;color:#fff;border:none;border-radius:6px}
+.room{padding:8px;border:1px solid #ddd;margin-bottom:5px;border-radius:6px;cursor:pointer}
+.room:hover{background:#ffeaea}
+@media(max-width:768px){
+ #chatPage{flex-direction:column}
+ .sidebar{width:100%;border-right:none;border-bottom:2px solid #c40000}
+}
+</style>
+</head>
+
+<body>
+<div class="header">Pamwera ZM</div>
+
+<div id="authBox">
+ <input id="email" placeholder="Email">
+ <input id="password" type="password">
+ <button onclick="login()">Login</button>
+ <button onclick="register()">Register</button>
+</div>
+
+<div id="appBox">
+ <div class="nav">
+  <button onclick="chatPage.style.display='flex';settingsPage.style.display='none'">💬 Chat</button>
+  <button onclick="chatPage.style.display='none';settingsPage.style.display='block'">⚙️ Settings</button>
+ </div>
+
+ <div id="chatPage" class="page">
+  <div class="sidebar">
+   <h3>Rooms</h3>
+   <div id="rooms"></div>
+   <input id="roomName" placeholder="New room">
+   <button onclick="createRoom()">Create Room</button>
+   <h3>Inbox</h3>
+   <div id="inboxUsers"></div>
+   <button onclick="logout()">Logout</button>
+  </div>
+  <div class="chat">
+   <h3 id="chatTitle">Chat</h3>
+   <div id="messages"></div>
+   <input type="file" id="file">
+   <input id="msg" placeholder="Type message">
+   <button onclick="send()">Send</button>
+  </div>
+ </div>
+
+ <div id="settingsPage" class="page">
+  <input id="pname" placeholder="Display Name">
+  <input id="plocation" placeholder="Location">
+  <input id="pstatus" placeholder="Status">
+  <button onclick="saveProfile()">Save Profile</button>
+ </div>
+</div>
+
+<div id="emojiPanel">
+ <span onclick="addEmoji('😀')">😀</span>
+ <span onclick="addEmoji('😂')">😂</span>
+ <span onclick="addEmoji('😍')">😍</span>
+</div>
+
+<div id="replyBox">Replying: <span id="replyText"></span>
+
+</body>
+</html>
